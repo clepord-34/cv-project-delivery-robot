@@ -5,6 +5,8 @@
 
 Keys: space = go/stop, a-e = pick target, q = quit
 
+When the robot arrives, the LED on the Arduino (pin 13) lights up and stays on.
+
 Values are printed in the terminal, twice a second and on every state change:
   time_s, target, state, camera (1 = ok), detect_ms (YOLO time), loop_ms,
   offset (-1 left .. 1 right), width (share of frame), left, right (motor command)
@@ -15,14 +17,16 @@ import numpy as np
 
 # ---- tune these on the real robot ----
 PORT, BAUD = "/dev/ttyACM0", 115200
-CONF, IMGSZ = 0.50, 512
-DRIVE, TURN, SEARCH = 230, 180, 210    # PWM, 0-255
-STOP_WIDTH = 0.60                     # arrived when marker fills % of frame width
+CONF, IMGSZ = 0.50, 192
+DRIVE, TURN, SEARCH = 150, 100, 100    # PWM, 0-255
+STOP_WIDTH = 0.50                     # arrived when marker fills % of frame width
 ARRIVE_FRAMES = 3
 CENTERED = 0.35                       # |offset| above this: turn in place before driving
-ALIGN = 195                            # PWM for that turn; raise it if the wheels stall
-SEARCH_ON, SEARCH_OFF = 0.30, 0.60    # searching pulses: turn this long (s), then stand still and look
-LOST_PAUSE = 0.8                      # target lost while closing in: stand still this long (s) before searching
+ALIGN = 100                            # PWM for that turn; raise it if the wheels stall
+SEARCH_ON, SEARCH_OFF = 0.20, 1.00    # searching pulses: turn this long (s), then stand still and look
+LOST_PAUSE = 1.0                      # target lost while closing in: stand still this long (s) before searching
+LED_HOLD_S = 5                        # --headless only: keep the program (and the LED) alive this long (s) after arriving.
+                                      # The Uno resets when the serial port closes, which turns the LED off.
 
 
 class Brain:
@@ -68,7 +72,7 @@ class Brain:
         self.hits = 0
         if abs(offset) > CENTERED:    # at the side: realign first, without moving forward
             self.state = "ALIGN"
-            return -ALIGN * self.side, ALIGN * self.side, None
+            return ALIGN * self.side, -ALIGN * self.side, None
         self.state = "APPROACH"
         turn = int(TURN * offset)
         return DRIVE + turn, DRIVE - turn, None
@@ -85,7 +89,7 @@ class Real:
             raise RuntimeError("cannot open camera")
         self.ser = serial.Serial(PORT, BAUD, timeout=0.1)
         time.sleep(2)                 # the Uno resets when the port opens
-        self.frame, self.out, self.alive = None, (0, 0, 0.0, None), True   # out = left, right, time set, hold
+        self.frame, self.out, self.alive = None, (0, 0, 0.0, None, 0), True   # out = left, right, time set, hold, led
         self.detect_ms = 0.0
         self.threads = [threading.Thread(target=f, daemon=True) for f in (self._grab, self._send)]
         for t in self.threads:
@@ -100,10 +104,10 @@ class Real:
 
     def _send(self):                  # repeat the command; stop when its hold time is over or the main loop stalls
         while self.alive:
-            left, right, stamp, hold = self.out
+            left, right, stamp, hold, led = self.out
             if time.time() - stamp >= min(hold or 1.5, 1.5):
                 left = right = 0
-            self.ser.write(f"{left} {right}\n".encode())
+            self.ser.write(f"{left} {right} {led}\n".encode())
             time.sleep(0.03)
 
     def see(self):
@@ -126,14 +130,14 @@ class Real:
                 seen[name] = (((x1 + x2) / 2 - w / 2) / (w / 2), width)
         return frame, seen
 
-    def drive(self, left, right, hold=None):
-        self.out = (left, right, time.time(), hold)
+    def drive(self, left, right, hold=None, led=False):
+        self.out = (left, right, time.time(), hold, int(led))
 
     def close(self):
         self.alive = False
         for t in self.threads:
             t.join(timeout=1)
-        self.ser.write(b"0 0\n")
+        self.ser.write(b"0 0 0\n")
         self.ser.close()
         self.cap.release()
 
@@ -165,27 +169,29 @@ def main():
 
     brain = Brain(args.target)
     robot = Real()
-    monitor = Monitor()
+    # monitor = Monitor()
     running = args.headless       # with a window, the robot waits for space
     if not args.headless:
         cv2.namedWindow("Delivery robot", cv2.WINDOW_NORMAL)
-        cv2.resizeWindow("Delivery robot", 960, 720)
+        cv2.resizeWindow("Delivery robot", 300, 300)
     try:
         while True:
             frame, seen = robot.see()
             camera = frame is not None
             left, right, hold = brain.step(seen) if camera and running else (0, 0, None)
             cmd = (left, right)
-            robot.drive(left, right, hold)
+            arrived = brain.state == "ARRIVED"     # LED on while we are at the destination
+            robot.drive(left, right, hold, led=arrived)
             state = "NO CAMERA" if not camera else brain.state if running else "PAUSED"
-            monitor.record(brain.target, state, camera, robot.detect_ms, seen, cmd)
+            # monitor.record(brain.target, state, camera, robot.detect_ms, seen, cmd)
             if not camera:            # no picture: show a black one
                 frame = np.zeros((480, 640, 3), np.uint8)
                 time.sleep(0.05)
 
             if args.headless:
                 if brain.state == "ARRIVED":
-                    print(f"Arrived at {brain.target}")
+                    print(f"Arrived at {brain.target} - LED on")
+                    time.sleep(LED_HOLD_S)        # keep the LED lit before the port closes
                     break
             else:
                 text = f"target {brain.target}  {state}  {robot.detect_ms:.0f} ms  motors {cmd[0]} {cmd[1]}"

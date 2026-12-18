@@ -1,12 +1,12 @@
-// Arduino Uno: receives "left right\n" (-255..255) from the Pi, drives the L298N.
+// Arduino Uno: receives "left right led\n" from the Pi (motors -255..255, led 0/1), drives the L298N
+// and the arrival LED. The old two-number form "left right\n" still works (LED unchanged).
 const int IN1 = 7, IN2 = 8;              // left motor
 const int IN3 = 9, IN4 = 10;             // right motor
 const int ENA = 5, ENB = 6;              // speed (PWM). Remove the ENA/ENB jumpers
-const int TRIG = A0, ECHO = A1;         // HC-SR04
-const bool USE_SONAR = false;            // set false if no sensor is fitted
-const int STOP_CM = 20;
+const int LED = 13;                      // arrival LED: the Uno's built-in LED, or an external LED + 220 ohm resistor to GND
 
 int left = 0, right = 0;
+bool ledOn = false;
 unsigned long lastCmd = 0;
 char buf[20];
 byte len = 0;
@@ -35,19 +35,11 @@ void motor(int i, int a, int b, int en, int speed) {
   analogWrite(en, min(abs(speed), 255));
 }
 
-bool blocked() {
-  if (!USE_SONAR) return false;
-  digitalWrite(TRIG, LOW);  delayMicroseconds(2);
-  digitalWrite(TRIG, HIGH); delayMicroseconds(10);
-  digitalWrite(TRIG, LOW);
-  long us = pulseIn(ECHO, HIGH, 20000);   // 0 means no echo
-  return us > 0 && us / 58 < STOP_CM;
-}
-
 void setup() {
-  int outs[] = {IN1, IN2, IN3, IN4, ENA, ENB, TRIG};
+  int outs[] = {IN1, IN2, IN3, IN4, ENA, ENB};
   for (int p : outs) pinMode(p, OUTPUT);
-  pinMode(ECHO, INPUT);
+  pinMode(LED, OUTPUT);
+  digitalWrite(LED, LOW);
   Serial.begin(115200);
 }
 
@@ -68,22 +60,23 @@ void loop() {
     char c = Serial.read();
     if (c == '\n') {
       buf[len] = 0;
-      int l, r;
-      if (sscanf(buf, "%d %d", &l, &r) == 2) { left = l; right = r; lastCmd = millis(); }
+      int l, r, d;
+      int n = sscanf(buf, "%d %d %d", &l, &r, &d);
+      if (n >= 2) {
+        left = l; right = r; lastCmd = millis();
+        if (n == 3) ledOn = (d != 0);
+      }
       len = 0;
     } else if (len < sizeof(buf) - 1) buf[len++] = c;
   }
-  if (millis() - lastCmd > 500) left = right = 0;    // Pi went silent
+  if (millis() - lastCmd > 500) left = right = 0;    // Pi went silent (motors stop; the LED keeps its last state)
+  digitalWrite(LED, ledOn);
 
-  bool forward = left + right > 0;                   // turning in place stays allowed
-  bool stop = forward && blocked();
-  motor(0, IN1, IN2, ENA, stop ? 0 : left);
-  motor(1, IN3, IN4, ENB, stop ? 0 : right);
-
-  // kickstart the motors to overcome static friction, then reduce to the commanded speed
-  // Search pulses: each pulse starts from standstill, so it gets the kick. Keep the Pi's
-  // SEARCH_ON longer than KICK_MS, otherwise the kick alone decides how far a pulse turns.
-  // motor(0, IN1, IN2, ENA, kick(0, stop ? 0 : left));
-  // motor(1, IN3, IN4, ENB, kick(1, stop ? 0 : right));
+  // Kick is disabled: pulses run at exactly the speed the Pi sends.
+  // If the wheels stall at the start of a pulse, raise SEARCH/ALIGN in robot.py (or re-enable kick()).
+  motor(0, IN1, IN2, ENA, left);
+  motor(1, IN3, IN4, ENB, right);
+  // motor(0, IN1, IN2, ENA, kick(0, left));
+  // motor(1, IN3, IN4, ENB, kick(1, right));
   delay(30);
 }

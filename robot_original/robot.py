@@ -1,7 +1,4 @@
-"""Delivery robot brain (Raspberry Pi 4), no-PWM version.
-
-Each motor is only on or off. The robot keeps rolling and steers by switching
-one wheel off.
+"""Delivery robot brain (Raspberry Pi 4).
 
   python robot.py B            deliver to marker B
   add --headless to run without a window
@@ -10,7 +7,7 @@ Keys: space = go/stop, a-e = pick target, q = quit
 
 Values are printed in the terminal, twice a second and on every state change:
   time_s, target, state, camera (1 = ok), detect_ms (YOLO time), loop_ms,
-  offset (-1 left .. 1 right), width (share of frame), left, right (1 = forward, -1 = back, 0 = off)
+  offset (-1 left .. 1 right), width (share of frame), left, right (motor command)
 """
 import argparse, threading, time
 import cv2
@@ -18,47 +15,63 @@ import numpy as np
 
 # ---- tune these on the real robot ----
 PORT, BAUD = "/dev/ttyACM0", 115200
-CONF, IMGSZ = 0.50, 320
-STOP_WIDTH = 0.50                     # arrived when marker fills n% of frame width
+CONF, IMGSZ = 0.50, 192
+DRIVE, TURN, SEARCH = 150, 100, 100    # PWM, 0-255
+STOP_WIDTH = 0.50                     # arrived when marker fills % of frame width
 ARRIVE_FRAMES = 3
-TURN_AT = 0.35                         # |offset| above this: start steering
-STRAIGHT_AT = 0.15                     # |offset| below this: go straight again
-LOST_SECONDS = 0.4                     # keep going this long if detection drops out
+CENTERED = 0.35                       # |offset| above this: turn in place before driving
+ALIGN = 100                            # PWM for that turn; raise it if the wheels stall
+SEARCH_ON, SEARCH_OFF = 0.20, 1.00    # searching pulses: turn this long (s), then stand still and look
+LOST_PAUSE = 1.0                      # target lost while closing in: stand still this long (s) before searching
 
 
 class Brain:
-    """Turns what is seen into (left, right): 1 = forward, -1 = back, 0 = off."""
+    """Turns what is seen into (left, right, hold): motor speeds, and for how many
+    seconds they should last (None = until the next command)."""
+    TRACKING = ("ALIGN", "APPROACH", "CHECKING")
+
     def __init__(self, target):
         self.reset(target)
 
     def reset(self, target):
         self.target, self.hits, self.side, self.state = target, 0, 1, "SEARCH"
-        self.turning, self.cmd, self.seen_at = False, (0, 0), 0.0
+        # LOST: when the target was lost. SEARCH: when the current turn / look phase began.
+        self.turning, self.since = True, time.monotonic()
 
-    def step(self, seen, now=None):   # seen: {name: (offset -1..1, width 0..1)}
-        now = time.time() if now is None else now
+    def search(self, now):            # pulse: turn a little, stand still and look, repeat
+        if now - self.since >= (SEARCH_ON if self.turning else SEARCH_OFF):
+            self.turning, self.since = not self.turning, now
+        if not self.turning:
+            return 0, 0, None
+        hold = max(SEARCH_ON - (now - self.since), 0.05)   # the turn ends on time even if the loop is slow
+        return SEARCH * self.side, -SEARCH * self.side, hold
+
+    def step(self, seen):             # seen: {name: (offset -1..1, width 0..1)}
+        now = time.monotonic()
         if self.state == "ARRIVED":
-            return 0, 0
-        one_wheel = lambda: (0, 1) if self.side > 0 else (1, 0)
+            return 0, 0, None
         if self.target not in seen:
-            if now - self.seen_at < LOST_SECONDS:    # brief dropout: carry on
-                return self.cmd
-            self.hits, self.turning, self.state = 0, False, "SEARCH"
-            self.cmd = (self.side, -self.side)     # spin on the spot
-            return self.cmd
+            self.hits = 0
+            if self.state in self.TRACKING:       # lost it while closing in: stop first
+                self.state, self.since = "LOST", now
+            if self.state == "LOST":
+                if now - self.since < LOST_PAUSE:
+                    return 0, 0, None
+                self.state, self.turning, self.since = "SEARCH", True, now
+            return self.search(now)           # then look for it, towards the side it was last seen
         offset, width = seen[self.target]
-        self.seen_at = now
         self.side = 1 if offset >= 0 else -1
         if width >= STOP_WIDTH:
             self.hits += 1
             self.state = "ARRIVED" if self.hits >= ARRIVE_FRAMES else "CHECKING"
-            self.cmd = (0, 0)
-            return self.cmd
+            return 0, 0, None
         self.hits = 0
-        self.turning = abs(offset) > (STRAIGHT_AT if self.turning else TURN_AT)
-        self.state = "STEER" if self.turning else "APPROACH"
-        self.cmd = one_wheel() if self.turning else (1, 1)
-        return self.cmd
+        if abs(offset) > CENTERED:    # at the side: realign first, without moving forward
+            self.state = "ALIGN"
+            return ALIGN * self.side, -ALIGN * self.side, None
+        self.state = "APPROACH"
+        turn = int(TURN * offset)
+        return DRIVE + turn, DRIVE - turn, None
 
 
 class Real:
@@ -72,7 +85,7 @@ class Real:
             raise RuntimeError("cannot open camera")
         self.ser = serial.Serial(PORT, BAUD, timeout=0.1)
         time.sleep(2)                 # the Uno resets when the port opens
-        self.frame, self.cmd, self.stamp, self.alive = None, (0, 0), 0.0, True
+        self.frame, self.out, self.alive = None, (0, 0, 0.0, None), True   # out = left, right, time set, hold
         self.detect_ms = 0.0
         self.threads = [threading.Thread(target=f, daemon=True) for f in (self._grab, self._send)]
         for t in self.threads:
@@ -85,11 +98,13 @@ class Real:
             if not ok:
                 time.sleep(0.1)
 
-    def _send(self):                  # repeat the command; stop if the main loop stalls
+    def _send(self):                  # repeat the command; stop when its hold time is over or the main loop stalls
         while self.alive:
-            left, right = self.cmd if time.time() - self.stamp < 1.5 else (0, 0)
+            left, right, stamp, hold = self.out
+            if time.time() - stamp >= min(hold or 1.5, 1.5):
+                left = right = 0
             self.ser.write(f"{left} {right}\n".encode())
-            time.sleep(0.02)          # pass new commands on quickly
+            time.sleep(0.03)
 
     def see(self):
         frame = self.frame
@@ -111,8 +126,8 @@ class Real:
                 seen[name] = (((x1 + x2) / 2 - w / 2) / (w / 2), width)
         return frame, seen
 
-    def drive(self, left, right):
-        self.cmd, self.stamp = (left, right), time.time()
+    def drive(self, left, right, hold=None):
+        self.out = (left, right, time.time(), hold)
 
     def close(self):
         self.alive = False
@@ -150,19 +165,20 @@ def main():
 
     brain = Brain(args.target)
     robot = Real()
-    monitor = Monitor()
+    # monitor = Monitor()
     running = args.headless       # with a window, the robot waits for space
     if not args.headless:
         cv2.namedWindow("Delivery robot", cv2.WINDOW_NORMAL)
-        cv2.resizeWindow("Delivery robot", 960, 720)
+        cv2.resizeWindow("Delivery robot", 300, 300)
     try:
         while True:
             frame, seen = robot.see()
             camera = frame is not None
-            cmd = brain.step(seen) if camera and running else (0, 0)
-            robot.drive(*cmd)
+            left, right, hold = brain.step(seen) if camera and running else (0, 0, None)
+            cmd = (left, right)
+            robot.drive(left, right, hold)
             state = "NO CAMERA" if not camera else brain.state if running else "PAUSED"
-            monitor.record(brain.target, state, camera, robot.detect_ms, seen, cmd)
+            # monitor.record(brain.target, state, camera, robot.detect_ms, seen, cmd)
             if not camera:            # no picture: show a black one
                 frame = np.zeros((480, 640, 3), np.uint8)
                 time.sleep(0.05)

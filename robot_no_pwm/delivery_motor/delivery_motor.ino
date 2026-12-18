@@ -1,4 +1,8 @@
-// Arduino Uno, no-PWM version. Receives "left right\n" from the Pi:
+// Arduino Uno, no-PWM version. Receives two kinds of lines from the Pi:
+//   "left right\n"      continuous command, repeated by the Pi every ~20 ms
+//   "P left right ms\n" one timed nudge: run for ms, then stop by itself.
+//                       Used while searching so the robot moves in short, exactly
+//                       timed steps and stands still for a sharp camera picture.
 // left/right are 1 (forward), -1 (back) or 0 (off).
 const int IN1 = 7, IN2 = 8;              // left motor
 const int IN3 = 9, IN4 = 10;             // right motor
@@ -6,9 +10,13 @@ const int ENA = 5, ENB = 6;              // held HIGH (full power), same wiring 
 const int TRIG = A0, ECHO = A1;          // HC-SR04
 const bool USE_SONAR = false;            // set true if the sensor is fitted
 const int STOP_CM = 20;
+const int MAX_PULSE_MS = 400;            // safety limit for one nudge
 
 int left = 0, right = 0;
 unsigned long lastCmd = 0;
+int pulseL = 0, pulseR = 0;              // the nudge in progress
+unsigned long pulseUntil = 0;
+bool pulsing = false;
 char buf[24];
 byte len = 0;
 
@@ -40,14 +48,28 @@ void loop() {
     char c = Serial.read();
     if (c == '\n') {
       buf[len] = 0;
-      int l, r;
-      if (sscanf(buf, "%d %d", &l, &r) == 2) { left = l; right = r; lastCmd = millis(); }
+      int l, r, ms;
+      if (buf[0] == 'P') {                               // nudge: "P left right ms"
+        if (sscanf(buf + 1, "%d %d %d", &l, &r, &ms) == 3 && ms > 0) {
+          pulseL = l; pulseR = r;
+          pulseUntil = millis() + min(ms, MAX_PULSE_MS);
+          pulsing = true;
+        }
+      } else if (sscanf(buf, "%d %d", &l, &r) == 2) {    // continuous: "left right"
+        left = l; right = r; lastCmd = millis();
+      }
       len = 0;
     } else if (len < sizeof(buf) - 1) buf[len++] = c;
   }
   if (millis() - lastCmd > 500) left = right = 0;    // Pi went silent
 
-  bool stop = left + right > 0 && blocked();   // turning in place stays allowed
-  motor(IN1, IN2, stop ? 0 : left);
-  motor(IN3, IN4, stop ? 0 : right);
+  if (pulsing && (long)(millis() - pulseUntil) >= 0) pulsing = false;   // nudge finished
+  // During a nudge the repeated "stop" from the Pi is ignored, so the nudge
+  // lasts exactly as long as asked; afterwards the latest command applies.
+  int l = pulsing ? pulseL : left;
+  int r = pulsing ? pulseR : right;
+
+  bool stop = l + r > 0 && blocked();   // turning in place stays allowed
+  motor(IN1, IN2, stop ? 0 : l);
+  motor(IN3, IN4, stop ? 0 : r);
 }

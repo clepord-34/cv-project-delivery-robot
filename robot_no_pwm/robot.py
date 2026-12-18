@@ -3,6 +3,10 @@
 Each motor is only on or off. The robot keeps rolling and steers by switching
 one wheel off.
 
+Sharp pictures: the robot never looks while it is moving.
+  * Searching: it nudges (short turn), stands still, looks, nudges again ...
+  * Marker lost while driving: it stops at once and looks again before searching.
+
   python robot.py B            deliver to marker B
   add --headless to run without a window
 
@@ -10,7 +14,8 @@ Keys: space = go/stop, a-e = pick target, q = quit
 
 Values are printed in the terminal, twice a second and on every state change:
   time_s, target, state, camera (1 = ok), detect_ms (YOLO time), loop_ms,
-  offset (-1 left .. 1 right), width (share of frame), left, right (1 = forward, -1 = back, 0 = off)
+  offset (-1 left .. 1 right), width (share of frame), left, right (1 = forward, -1 = back, 0 = off),
+  pulse_ms (> 0: one timed nudge, run and ended by the Arduino)
 """
 import argparse, threading, time
 import cv2
@@ -23,42 +28,59 @@ STOP_WIDTH = 0.50                     # arrived when marker fills n% of frame wi
 ARRIVE_FRAMES = 3
 TURN_AT = 0.35                         # |offset| above this: start steering
 STRAIGHT_AT = 0.15                     # |offset| below this: go straight again
-LOST_SECONDS = 0.4                     # keep going this long if detection drops out
+TURN_MS = 120                          # search: length of each turn nudge (Arduino times it)
+SETTLE = 0.7                           # search: stand still this long after a nudge so the camera
+                                       #   image is sharp and YOLO has run on it (>= camera lag + detect time)
+LOST_PAUSE = 0.8                       # marker lost while driving: stop and look this long first
 
 
 class Brain:
-    """Turns what is seen into (left, right): 1 = forward, -1 = back, 0 = off."""
+    """Turns what is seen into (left, right, pulse_ms).
+
+    left/right: 1 = forward, -1 = back, 0 = off.
+    pulse_ms > 0 means "do this once for pulse_ms, then stop" (the Arduino times it).
+    pulse_ms == 0 means a normal continuous command.
+    """
     def __init__(self, target):
         self.reset(target)
 
     def reset(self, target):
         self.target, self.hits, self.side, self.state = target, 0, 1, "SEARCH"
-        self.turning, self.cmd, self.seen_at = False, (0, 0), 0.0
+        self.turning = False
+        self.wait_until = None            # None: look first, then start nudging
 
     def step(self, seen, now=None):   # seen: {name: (offset -1..1, width 0..1)}
         now = time.time() if now is None else now
         if self.state == "ARRIVED":
-            return 0, 0
+            return 0, 0, 0
         one_wheel = lambda: (0, 1) if self.side > 0 else (1, 0)
+
         if self.target not in seen:
-            if now - self.seen_at < LOST_SECONDS:    # brief dropout: carry on
-                return self.cmd
-            self.hits, self.turning, self.state = 0, False, "SEARCH"
-            self.cmd = (self.side, -self.side)     # spin on the spot
-            return self.cmd
+            if self.state not in ("SEARCH", "LOST"):
+                # was tracking it and lost it: stop dead and look again
+                self.hits, self.turning, self.state = 0, False, "LOST"
+                self.wait_until = now + LOST_PAUSE
+                return 0, 0, 0
+            if self.wait_until is None:               # just started: look before moving
+                self.wait_until = now + SETTLE
+            if now < self.wait_until:                  # standing still, looking
+                return 0, 0, 0
+            # still nothing after a sharp look: one short nudge, then stand still again
+            self.state = "SEARCH"
+            self.wait_until = now + TURN_MS / 1000 + SETTLE
+            return self.side, -self.side, TURN_MS
+
         offset, width = seen[self.target]
-        self.seen_at = now
+        self.wait_until = None
         self.side = 1 if offset >= 0 else -1
         if width >= STOP_WIDTH:
             self.hits += 1
             self.state = "ARRIVED" if self.hits >= ARRIVE_FRAMES else "CHECKING"
-            self.cmd = (0, 0)
-            return self.cmd
+            return 0, 0, 0
         self.hits = 0
         self.turning = abs(offset) > (STRAIGHT_AT if self.turning else TURN_AT)
         self.state = "STEER" if self.turning else "APPROACH"
-        self.cmd = one_wheel() if self.turning else (1, 1)
-        return self.cmd
+        return (*one_wheel(), 0) if self.turning else (1, 1, 0)
 
 
 class Real:
@@ -72,6 +94,7 @@ class Real:
             raise RuntimeError("cannot open camera")
         self.ser = serial.Serial(PORT, BAUD, timeout=0.1)
         time.sleep(2)                 # the Uno resets when the port opens
+        self.lock = threading.Lock()  # the serial port is written from two threads
         self.frame, self.cmd, self.stamp, self.alive = None, (0, 0), 0.0, True
         self.detect_ms = 0.0
         self.threads = [threading.Thread(target=f, daemon=True) for f in (self._grab, self._send)]
@@ -85,10 +108,14 @@ class Real:
             if not ok:
                 time.sleep(0.1)
 
+    def _write(self, text):
+        with self.lock:
+            self.ser.write(text.encode())
+
     def _send(self):                  # repeat the command; stop if the main loop stalls
         while self.alive:
             left, right = self.cmd if time.time() - self.stamp < 1.5 else (0, 0)
-            self.ser.write(f"{left} {right}\n".encode())
+            self._write(f"{left} {right}\n")
             time.sleep(0.02)          # pass new commands on quickly
 
     def see(self):
@@ -111,14 +138,18 @@ class Real:
                 seen[name] = (((x1 + x2) / 2 - w / 2) / (w / 2), width)
         return frame, seen
 
-    def drive(self, left, right):
-        self.cmd, self.stamp = (left, right), time.time()
+    def drive(self, left, right, pulse_ms=0):
+        if pulse_ms:                  # sent once; the Arduino runs it and stops by itself.
+            self.cmd, self.stamp = (0, 0), time.time()   # the repeated command stays "stop"
+            self._write(f"P {left} {right} {pulse_ms}\n")
+        else:
+            self.cmd, self.stamp = (left, right), time.time()
 
     def close(self):
         self.alive = False
         for t in self.threads:
             t.join(timeout=1)
-        self.ser.write(b"0 0\n")
+        self._write("0 0\n")
         self.ser.close()
         self.cap.release()
 
@@ -126,7 +157,7 @@ class Real:
 class Monitor:
     """Prints the important values in the terminal."""
     FIELDS = ["time_s", "target", "state", "camera", "detect_ms", "loop_ms",
-              "offset", "width", "left", "right"]
+              "offset", "width", "left", "right", "pulse_ms"]
 
     def __init__(self):
         self.start = self.last = time.time()
@@ -159,7 +190,7 @@ def main():
         while True:
             frame, seen = robot.see()
             camera = frame is not None
-            cmd = brain.step(seen) if camera and running else (0, 0)
+            cmd = brain.step(seen) if camera and running else (0, 0, 0)
             robot.drive(*cmd)
             state = "NO CAMERA" if not camera else brain.state if running else "PAUSED"
             monitor.record(brain.target, state, camera, robot.detect_ms, seen, cmd)
@@ -172,7 +203,7 @@ def main():
                     print(f"Arrived at {brain.target}")
                     break
             else:
-                text = f"target {brain.target}  {state}  {robot.detect_ms:.0f} ms  motors {cmd[0]} {cmd[1]}"
+                text = f"target {brain.target}  {state}  {robot.detect_ms:.0f} ms  motors {cmd[0]} {cmd[1]}" + (f" nudge {cmd[2]} ms" if cmd[2] else "")
                 cv2.putText(frame, text, (10, 25), 0, 0.6, (255, 255, 255), 2)
                 cv2.imshow("Delivery robot", frame)
                 key = chr(cv2.waitKey(1) & 0xFF)

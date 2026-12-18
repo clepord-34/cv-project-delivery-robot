@@ -15,42 +15,63 @@ import numpy as np
 
 # ---- tune these on the real robot ----
 PORT, BAUD = "/dev/ttyACM0", 115200
-CONF, IMGSZ = 0.50, 320
+CONF, IMGSZ = 0.50, 512
 DRIVE, TURN, SEARCH = 230, 180, 210    # PWM, 0-255
 STOP_WIDTH = 0.60                     # arrived when marker fills % of frame width
 ARRIVE_FRAMES = 3
 CENTERED = 0.35                       # |offset| above this: turn in place before driving
 ALIGN = 195                            # PWM for that turn; raise it if the wheels stall
+SEARCH_ON, SEARCH_OFF = 0.30, 0.60    # searching pulses: turn this long (s), then stand still and look
+LOST_PAUSE = 0.8                      # target lost while closing in: stand still this long (s) before searching
 
 
 class Brain:
-    """Turns what is seen into (left, right) motor speeds."""
+    """Turns what is seen into (left, right, hold): motor speeds, and for how many
+    seconds they should last (None = until the next command)."""
+    TRACKING = ("ALIGN", "APPROACH", "CHECKING")
+
     def __init__(self, target):
         self.reset(target)
 
     def reset(self, target):
         self.target, self.hits, self.side, self.state = target, 0, 1, "SEARCH"
+        # LOST: when the target was lost. SEARCH: when the current turn / look phase began.
+        self.turning, self.since = True, time.monotonic()
+
+    def search(self, now):            # pulse: turn a little, stand still and look, repeat
+        if now - self.since >= (SEARCH_ON if self.turning else SEARCH_OFF):
+            self.turning, self.since = not self.turning, now
+        if not self.turning:
+            return 0, 0, None
+        hold = max(SEARCH_ON - (now - self.since), 0.05)   # the turn ends on time even if the loop is slow
+        return SEARCH * self.side, -SEARCH * self.side, hold
 
     def step(self, seen):             # seen: {name: (offset -1..1, width 0..1)}
+        now = time.monotonic()
         if self.state == "ARRIVED":
-            return 0, 0
+            return 0, 0, None
         if self.target not in seen:
             self.hits = 0
-            self.state = "SEARCH"
-            return SEARCH * self.side, -SEARCH * self.side
+            if self.state in self.TRACKING:       # lost it while closing in: stop first
+                self.state, self.since = "LOST", now
+            if self.state == "LOST":
+                if now - self.since < LOST_PAUSE:
+                    return 0, 0, None
+                self.state, self.turning, self.since = "SEARCH", True, now
+            return self.search(now)           # then look for it, towards the side it was last seen
         offset, width = seen[self.target]
         self.side = 1 if offset >= 0 else -1
         if width >= STOP_WIDTH:
             self.hits += 1
             self.state = "ARRIVED" if self.hits >= ARRIVE_FRAMES else "CHECKING"
-            return 0, 0
+            return 0, 0, None
         self.hits = 0
-        if abs(offset) > CENTERED:    # at the side: face it first, without moving forward
+        if abs(offset) > CENTERED:    # at the side: realign first, without moving forward
             self.state = "ALIGN"
-            return -ALIGN * self.side, ALIGN * self.side
+            return -ALIGN * self.side, ALIGN * self.side, None
         self.state = "APPROACH"
         turn = int(TURN * offset)
-        return DRIVE + turn, DRIVE - turn
+        return DRIVE + turn, DRIVE - turn, None
 
 
 class Real:
@@ -64,7 +85,7 @@ class Real:
             raise RuntimeError("cannot open camera")
         self.ser = serial.Serial(PORT, BAUD, timeout=0.1)
         time.sleep(2)                 # the Uno resets when the port opens
-        self.frame, self.cmd, self.stamp, self.alive = None, (0, 0), 0.0, True
+        self.frame, self.out, self.alive = None, (0, 0, 0.0, None), True   # out = left, right, time set, hold
         self.detect_ms = 0.0
         self.threads = [threading.Thread(target=f, daemon=True) for f in (self._grab, self._send)]
         for t in self.threads:
@@ -77,11 +98,13 @@ class Real:
             if not ok:
                 time.sleep(0.1)
 
-    def _send(self):                  # repeat the command; stop if the main loop stalls
+    def _send(self):                  # repeat the command; stop when its hold time is over or the main loop stalls
         while self.alive:
-            left, right = self.cmd if time.time() - self.stamp < 1.5 else (0, 0)
+            left, right, stamp, hold = self.out
+            if time.time() - stamp >= min(hold or 1.5, 1.5):
+                left = right = 0
             self.ser.write(f"{left} {right}\n".encode())
-            time.sleep(0.1)
+            time.sleep(0.03)
 
     def see(self):
         frame = self.frame
@@ -103,8 +126,8 @@ class Real:
                 seen[name] = (((x1 + x2) / 2 - w / 2) / (w / 2), width)
         return frame, seen
 
-    def drive(self, left, right):
-        self.cmd, self.stamp = (left, right), time.time()
+    def drive(self, left, right, hold=None):
+        self.out = (left, right, time.time(), hold)
 
     def close(self):
         self.alive = False
@@ -151,8 +174,9 @@ def main():
         while True:
             frame, seen = robot.see()
             camera = frame is not None
-            cmd = brain.step(seen) if camera and running else (0, 0)
-            robot.drive(*cmd)
+            left, right, hold = brain.step(seen) if camera and running else (0, 0, None)
+            cmd = (left, right)
+            robot.drive(left, right, hold)
             state = "NO CAMERA" if not camera else brain.state if running else "PAUSED"
             monitor.record(brain.target, state, camera, robot.detect_ms, seen, cmd)
             if not camera:            # no picture: show a black one

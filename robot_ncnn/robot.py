@@ -17,7 +17,8 @@ import numpy as np
 
 # ---- tune these on the real robot ----
 PORT, BAUD = "/dev/ttyACM0", 115200
-CONF, IMGSZ = 0.50, 192
+MODEL = "marker_yolo_ncnn_model"      # NCNN folder, or "marker_yolo.pt" to use the PyTorch model
+CONF, IMGSZ = 0.50, 384             # NCNN ignores IMGSZ and uses its export size (384, in metadata.yaml); IMGSZ only applies to a .pt MODEL
 DRIVE, TURN, SEARCH = 150, 120, 100    # PWM, 0-255
 STOP_WIDTH = 0.40                     # arrived when marker fills % of frame width
 ARRIVE_FRAMES = 3
@@ -100,7 +101,7 @@ class Real:
     def __init__(self):
         import serial
         from ultralytics import YOLO
-        self.model = YOLO("marker_yolo_ncnn_model")
+        self.model = YOLO(MODEL)
         self.cap = cv2.VideoCapture(0)
         if not self.cap.isOpened():
             raise RuntimeError("cannot open camera")

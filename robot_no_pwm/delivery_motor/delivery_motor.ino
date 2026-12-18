@@ -1,7 +1,7 @@
 // Arduino Uno, no-PWM version. Receives two kinds of lines from the Pi:
 //   "left right\n"      continuous command, repeated by the Pi every ~20 ms
 //   "P left right ms\n" one timed nudge: run for ms, then stop by itself.
-//                       Used while searching so the robot moves in short, exactly
+//                       Used while searching and aligning so the robot moves in short, exactly
 //                       timed steps and stands still for a sharp camera picture.
 // left/right are 1 (forward), -1 (back) or 0 (off).
 const int IN1 = 7, IN2 = 8;              // left motor

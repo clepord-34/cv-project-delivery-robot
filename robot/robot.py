@@ -18,13 +18,15 @@ import numpy as np
 # ---- tune these on the real robot ----
 PORT, BAUD = "/dev/ttyACM0", 115200
 CONF, IMGSZ = 0.50, 192
-DRIVE, TURN, SEARCH = 150, 100, 100    # PWM, 0-255
-STOP_WIDTH = 0.50                     # arrived when marker fills % of frame width
+DRIVE, TURN, SEARCH = 150, 120, 100    # PWM, 0-255
+STOP_WIDTH = 0.40                     # arrived when marker fills % of frame width
 ARRIVE_FRAMES = 3
 CENTERED = 0.35                       # |offset| above this: turn in place before driving
 ALIGN = 100                            # PWM for that turn; raise it if the wheels stall
-SEARCH_ON, SEARCH_OFF = 0.20, 1.00    # searching pulses: turn this long (s), then stand still and look
-LOST_PAUSE = 1.0                      # target lost while closing in: stand still this long (s) before searching
+ALIGN_ON, ALIGN_OFF = 0.20, 1.80      # turn pulse, then stop and check alignment
+CENTER_WAIT = 2.0                     # pause after alignment before driving forward
+SEARCH_ON, SEARCH_OFF = 0.20, 1.80    # searching pulses: turn this long (s), then stand still and look
+LOST_PAUSE = 2.0                      # target lost while closing in: stand still this long (s) before searching
 LED_HOLD_S = 5                        # --headless only: keep the program (and the LED) alive this long (s) after arriving.
                                       # The Uno resets when the serial port closes, which turns the LED off.
 
@@ -32,7 +34,7 @@ LED_HOLD_S = 5                        # --headless only: keep the program (and t
 class Brain:
     """Turns what is seen into (left, right, hold): motor speeds, and for how many
     seconds they should last (None = until the next command)."""
-    TRACKING = ("ALIGN", "APPROACH", "CHECKING")
+    TRACKING = ("ALIGN", "CENTER_WAIT", "APPROACH", "CHECKING")
 
     def __init__(self, target):
         self.reset(target)
@@ -41,6 +43,8 @@ class Brain:
         self.target, self.hits, self.side, self.state = target, 0, 1, "SEARCH"
         # LOST: when the target was lost. SEARCH: when the current turn / look phase began.
         self.turning, self.since = True, time.monotonic()
+        self.align_turning, self.align_since = True, None
+        self.center_since = None
 
     def search(self, now):            # pulse: turn a little, stand still and look, repeat
         if now - self.since >= (SEARCH_ON if self.turning else SEARCH_OFF):
@@ -71,8 +75,21 @@ class Brain:
             return 0, 0, None
         self.hits = 0
         if abs(offset) > CENTERED:    # at the side: realign first, without moving forward
+            if self.state != "ALIGN":
+                self.align_turning, self.align_since = True, now
+            elif now - self.align_since >= (ALIGN_ON if self.align_turning else ALIGN_OFF):
+                self.align_turning, self.align_since = not self.align_turning, now
             self.state = "ALIGN"
-            return ALIGN * self.side, -ALIGN * self.side, None
+            if not self.align_turning:
+                return 0, 0, None
+            hold = max(ALIGN_ON - (now - self.align_since), 0.05)
+            return ALIGN * self.side, -ALIGN * self.side, hold
+        if self.state == "ALIGN":
+            self.state, self.center_since = "CENTER_WAIT", now
+            return 0, 0, None
+        if self.state == "CENTER_WAIT":
+            if now - self.center_since < CENTER_WAIT:
+                return 0, 0, None
         self.state = "APPROACH"
         turn = int(TURN * offset)
         return DRIVE + turn, DRIVE - turn, None

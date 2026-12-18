@@ -5,6 +5,7 @@ one wheel off.
 
 Sharp pictures: the robot never looks while it is moving.
   * Searching: it nudges (short turn), stands still, looks, nudges again ...
+  * Aligning: it nudges, stops to check the picture, and waits a second before driving.
   * Marker lost while driving: it stops at once and looks again before searching.
 
   python robot.py B            deliver to marker B
@@ -23,15 +24,16 @@ import numpy as np
 
 # ---- tune these on the real robot ----
 PORT, BAUD = "/dev/ttyACM0", 115200
-CONF, IMGSZ = 0.50, 320
-STOP_WIDTH = 0.50                     # arrived when marker fills n% of frame width
+CONF, IMGSZ = 0.50, 192
+STOP_WIDTH = 0.40                     # arrived when marker fills % of frame width
 ARRIVE_FRAMES = 3
 TURN_AT = 0.35                         # |offset| above this: start steering
-STRAIGHT_AT = 0.15                     # |offset| below this: go straight again
-TURN_MS = 120                          # search: length of each turn nudge (Arduino times it)
-SETTLE = 0.7                           # search: stand still this long after a nudge so the camera
+STRAIGHT_AT = 0.35                     # |offset| below this: finish alignment
+TURN_MS = 200                          # length of each timed turn pulse (Arduino times it)
+SETTLE = 1.8                           # stand still after a pulse so the camera
                                        #   image is sharp and YOLO has run on it (>= camera lag + detect time)
-LOST_PAUSE = 0.8                       # marker lost while driving: stop and look this long first
+CENTER_WAIT = 2.0                      # pause after alignment before driving forward
+LOST_PAUSE = 2.0                       # marker lost while driving: stop and look this long first
 
 
 class Brain:
@@ -48,6 +50,7 @@ class Brain:
         self.target, self.hits, self.side, self.state = target, 0, 1, "SEARCH"
         self.turning = False
         self.wait_until = None            # None: look first, then start nudging
+        self.center_wait_until = None
 
     def step(self, seen, now=None):   # seen: {name: (offset -1..1, width 0..1)}
         now = time.time() if now is None else now
@@ -71,16 +74,32 @@ class Brain:
             return self.side, -self.side, TURN_MS
 
         offset, width = seen[self.target]
-        self.wait_until = None
         self.side = 1 if offset >= 0 else -1
         if width >= STOP_WIDTH:
+            self.wait_until = None
+            self.center_wait_until = None
             self.hits += 1
             self.state = "ARRIVED" if self.hits >= ARRIVE_FRAMES else "CHECKING"
             return 0, 0, 0
         self.hits = 0
+        if self.state in ("ALIGN", "STEER") and self.wait_until is not None:
+            if now < self.wait_until:
+                return 0, 0, 0
+            self.wait_until = None
         self.turning = abs(offset) > (STRAIGHT_AT if self.turning else TURN_AT)
-        self.state = "STEER" if self.turning else "APPROACH"
-        return (*one_wheel(), 0) if self.turning else (1, 1, 0)
+        if self.turning:
+            self.state = "STEER"
+            self.wait_until = now + TURN_MS / 1000 + SETTLE
+            return (*one_wheel(), TURN_MS)
+        if self.state in ("ALIGN", "STEER"):
+            self.state = "CENTER_WAIT"
+            self.center_wait_until = now + CENTER_WAIT
+            return 0, 0, 0
+        if self.state == "CENTER_WAIT" and now < self.center_wait_until:
+            return 0, 0, 0
+        self.state = "APPROACH"
+        self.center_wait_until = None
+        return 1, 1, 0
 
 
 class Real:

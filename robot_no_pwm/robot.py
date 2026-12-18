@@ -39,7 +39,7 @@ class Brain:
         now = time.time() if now is None else now
         if self.state == "ARRIVED":
             return 0, 0
-        one_wheel = lambda: (1, 0) if self.side > 0 else (0, 1)
+        one_wheel = lambda: (0, 1) if self.side > 0 else (1, 0)
         if self.target not in seen:
             if now - self.seen_at < LOST_SECONDS:    # brief dropout: carry on
                 return self.cmd

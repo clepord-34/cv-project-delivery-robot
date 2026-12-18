@@ -38,12 +38,12 @@ int lastDir[2] = {0, 0};
 unsigned long kickStart[2];
 
 // kick() is a hack to overcome static friction. It returns 255 for the first KICK_MS milliseconds after a direction change, then returns the commanded speed. This is only needed if the robot is heavy or the motors are weak.
-// int kick(int i, int speed) {
-//   int dir = (speed > 0) - (speed < 0);
-//   if (dir != lastDir[i]) { lastDir[i] = dir; kickStart[i] = millis(); }
-//   if (dir != 0 && millis() - kickStart[i] < KICK_MS) return dir * 255;
-//   return speed;
-// }
+int kick(int i, int speed) {
+  int dir = (speed > 0) - (speed < 0);
+  if (dir != lastDir[i]) { lastDir[i] = dir; kickStart[i] = millis(); }
+  if (dir != 0 && millis() - kickStart[i] < KICK_MS) return dir * 255;
+  return speed;
+}
 
 void loop() {
   while (Serial.available()) {
@@ -59,11 +59,11 @@ void loop() {
 
   bool forward = left + right > 0;                   // turning in place stays allowed
   bool stop = forward && blocked();
-  motor(IN1, IN2, ENA, stop ? 0 : left);
-  motor(IN3, IN4, ENB, stop ? 0 : right);
+  // motor(IN1, IN2, ENA, stop ? 0 : left);
+  // motor(IN3, IN4, ENB, stop ? 0 : right);
 
   // kickstart the motors to overcome static friction, then reduce to the commanded speed
-  // motor(IN1, IN2, ENA, kick(0, stop ? 0 : left));
-  // motor(IN3, IN4, ENB, kick(1, stop ? 0 : right));
+  motor(IN1, IN2, ENA, kick(0, stop ? 0 : left));
+  motor(IN3, IN4, ENB, kick(1, stop ? 0 : right));
   delay(30);
 }

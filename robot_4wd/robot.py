@@ -47,7 +47,7 @@ class Brain:
         self.hits = 0
         if abs(offset) > CENTERED:    # at the side: face it first, without moving forward
             self.state = "ALIGN"
-            return ALIGN * self.side, -ALIGN * self.side
+            return -ALIGN * self.side, ALIGN * self.side
         self.state = "APPROACH"
         turn = int(TURN * offset)
         return DRIVE + turn, DRIVE - turn

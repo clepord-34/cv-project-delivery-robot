@@ -19,15 +19,20 @@ import numpy as np
 PORT, BAUD = "/dev/ttyACM0", 115200
 MODEL = "marker_yolo_ncnn_model"      # NCNN folder, or "marker_yolo.pt" to use the PyTorch model
 CONF, IMGSZ = 0.50, 384             # NCNN ignores IMGSZ and uses its export size (384, in metadata.yaml); IMGSZ only applies to a .pt MODEL
-DRIVE, TURN, SEARCH = 150, 120, 100    # PWM, 0-255
+DRIVE, SEARCH = 140, 130    # PWM, 0-255
 STOP_WIDTH = 0.40                     # arrived when marker fills % of frame width
 ARRIVE_FRAMES = 3
-CENTERED = 0.35                       # |offset| above this: turn in place before driving
-ALIGN = 100                            # PWM for that turn; raise it if the wheels stall
+CENTER_OK = 0.10                      # |offset| at or below this = truly centred: aligning stops, robot drives straight
+REALIGN_AT = 0.25                     # while driving straight, |offset| above this: stop and align again (gap = no chatter)
+ALIGN = 130                            # PWM for that turn; raise it if the wheels stall
 ALIGN_ON, ALIGN_OFF = 0.20, 1.80      # turn pulse, then stop and check alignment
+TOWARD = -1                           # motor sign that turns the robot TOWARDS the marker (left = TOWARD*side*speed).
+                                      # ALIGN was verified on the robot with this sign; search and steering now share it.
+                                      # If everything turns the wrong way after a wiring change, flip just this one.
+EDGE_LIMIT = 0.92                     # also align if the marker's outer edge gets this close to the frame edge (about to be lost)
 CENTER_WAIT = 2.0                     # pause after alignment before driving forward
 SEARCH_ON, SEARCH_OFF = 0.20, 1.80    # searching pulses: turn this long (s), then stand still and look
-LOST_PAUSE = 2.0                      # target lost while closing in: stand still this long (s) before searching
+LOST_PAUSE = 3.0                      # target lost while closing in: stand still this long (s) before searching
 LED_HOLD_S = 5                        # --headless only: keep the program (and the LED) alive this long (s) after arriving.
                                       # The Uno resets when the serial port closes, which turns the LED off.
 
@@ -53,7 +58,7 @@ class Brain:
         if not self.turning:
             return 0, 0, None
         hold = max(SEARCH_ON - (now - self.since), 0.05)   # the turn ends on time even if the loop is slow
-        return SEARCH * self.side, -SEARCH * self.side, hold
+        return TOWARD * SEARCH * self.side, -TOWARD * SEARCH * self.side, hold
 
     def step(self, seen):             # seen: {name: (offset -1..1, width 0..1)}
         now = time.monotonic()
@@ -75,7 +80,11 @@ class Brain:
             self.state = "ARRIVED" if self.hits >= ARRIVE_FRAMES else "CHECKING"
             return 0, 0, None
         self.hits = 0
-        if abs(offset) > CENTERED:    # at the side: realign first, without moving forward
+        # hysteresis: once aligning, keep turning until truly centred (CENTER_OK);
+        # once driving straight, only stop and realign if it drifts past REALIGN_AT.
+        limit = CENTER_OK if self.state == "ALIGN" else REALIGN_AT
+        need_align = abs(offset) > limit or abs(offset) + width > EDGE_LIMIT
+        if need_align:                # at the side: realign first, without moving forward
             if self.state != "ALIGN":
                 self.align_turning, self.align_since = True, now
             elif now - self.align_since >= (ALIGN_ON if self.align_turning else ALIGN_OFF):
@@ -84,7 +93,7 @@ class Brain:
             if not self.align_turning:
                 return 0, 0, None
             hold = max(ALIGN_ON - (now - self.align_since), 0.05)
-            return ALIGN * self.side, -ALIGN * self.side, hold
+            return TOWARD * ALIGN * self.side, -TOWARD * ALIGN * self.side, hold
         if self.state == "ALIGN":
             self.state, self.center_since = "CENTER_WAIT", now
             return 0, 0, None
@@ -92,8 +101,7 @@ class Brain:
             if now - self.center_since < CENTER_WAIT:
                 return 0, 0, None
         self.state = "APPROACH"
-        turn = int(TURN * offset)
-        return DRIVE + turn, DRIVE - turn, None
+        return DRIVE, DRIVE, None    # centred: straight ahead, no steering
 
 
 class Real:
